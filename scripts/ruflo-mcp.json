@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "ruflo": {
+      "command": "node",
+      "args": [
+        "/Users/runqi.lin/workspace/ruflo/v3/@claude-flow/cli/bin/cli.js",
+        "mcp",
+        "start"
+      ],
+      "env": {
+        "npm_config_update_notifier": "false",
+        "CLAUDE_FLOW_MODE": "v3",
+        "CLAUDE_FLOW_MEMORY_BACKEND": "hybrid"
+      }
+    }
+  }
+}
