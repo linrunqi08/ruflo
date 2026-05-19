@@ -3,7 +3,7 @@
     "ruflo": {
       "command": "node",
       "args": [
-        "/Users/runqi.lin/workspace/ruflo/v3/@claude-flow/cli/bin/cli.js",
+        "./v3/@claude-flow/cli/bin/cli.js",
         "mcp",
         "start"
       ],

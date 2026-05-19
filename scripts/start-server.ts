@@ -2,7 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { exec, execSync } from 'child_process';
+import { exec, execFile, execSync } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -10,12 +10,14 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.CLAUDE_FLOW_MCP_PORT) || 3002;
-const HOST = process.env.CLAUDE_FLOW_MCP_HOST || 'localhost';
-const CLI_BIN = path.resolve(__dirname, '../v3/@claude-flow/cli/bin/cli.js');
-const MCP_CONFIG = path.resolve(__dirname, 'ruflo-mcp.json');
+const HOST = process.env.CLAUDE_FLOW_MCP_HOST || '0.0.0.0';
+const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
+const CLI_BIN = process.env.RUFLO_CLI_BIN || path.resolve(__dirname, '../v3/@claude-flow/cli/bin/cli.js');
+const MCP_CONFIG = process.env.RUFLO_MCP_CONFIG || path.resolve(__dirname, 'ruflo-mcp.json');
+const CLAUDE_PERMISSION_MODE = process.env.CLAUDE_PERMISSION_MODE || 'bypassPermissions';
 
 const app = express();
-app.use(cors({ origin: ['http://localhost:3001', 'http://127.0.0.1:3001'] }));
+app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
 const server = createServer(app);
@@ -59,12 +61,26 @@ function broadcast(event: string, data: unknown) {
   wsClients.forEach((ws) => { if (ws.readyState === WebSocket.OPEN) ws.send(msg); });
 }
 
-// ─── Ruflo CLI helper ────────────────────────────────────────
+// ─── Ruflo CLI helpers ───────────────────────────────────────
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+function memoryStore(key: string, value: string, namespace: string): void {
+  const truncated = value.replace(/\n/g, ' ').slice(0, 2000);
+  execFile('node', [CLI_BIN, 'memory', 'store', '--key', key, '--value', truncated, '--namespace', namespace], {
+    env: { ...process.env, NODE_OPTIONS: '' },
+    cwd: PROJECT_ROOT,
+    timeout: 30000,
+  }, (error, _stdout, stderr) => {
+    if (error) console.error(`[memory] failed ${namespace}/${key}:`, stderr || error.message);
+    else console.log(`[memory] stored ${namespace}/${key}`);
+  });
+}
+
 function rufloExec(cmd: string, cwdDir?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const fullCmd = `node "${CLI_BIN}" ${cmd}`;
     exec(fullCmd, {
-      shell: '/bin/zsh',
+      shell: '/bin/bash',
       env: { ...process.env, NODE_OPTIONS: '' },
       cwd: cwdDir || process.env.HOME,
       timeout: 30000,
@@ -380,9 +396,9 @@ Structure your response clearly with sections for: Final Code, Review Summary, T
 
   await new Promise<void>((resolve) => {
     const child = exec(
-      `/usr/local/bin/claude -p --append-system-prompt 'Synthesize all agent outputs into a cohesive response.'`,
+      `${CLAUDE_BIN} -p --permission-mode ${CLAUDE_PERMISSION_MODE} --append-system-prompt 'Synthesize all agent outputs into a cohesive response.'`,
       {
-        shell: '/bin/zsh',
+        shell: '/bin/bash',
         env: { ...process.env, NODE_OPTIONS: '' },
         cwd: cwd || process.env.HOME,
         maxBuffer: 50 * 1024 * 1024,
@@ -425,13 +441,13 @@ function runAgentWithMCPPhase(
     emit({ type: 'agent_start', agent: phaseLabel, agentId: phaseAgentId });
 
     const sysEscaped = systemPrompt.replace(/'/g, "'\\''");
-    const cmd = `/usr/local/bin/claude -p --verbose --output-format stream-json --mcp-config '${MCP_CONFIG}' --append-system-prompt '${sysEscaped}'`;
+    const cmd = `${CLAUDE_BIN} -p --verbose --output-format stream-json --permission-mode ${CLAUDE_PERMISSION_MODE} --append-system-prompt '${sysEscaped}'`;
 
     let output = '';
     let lastText = '';
 
     const child = exec(cmd, {
-      shell: '/bin/zsh',
+      shell: '/bin/bash',
       env: { ...process.env, NODE_OPTIONS: '' },
       cwd: cwd || process.env.HOME,
       maxBuffer: 50 * 1024 * 1024,
@@ -502,8 +518,8 @@ const MAX_COORDINATOR_ROUNDS = 10;
 
 function callClaudePlain(prompt: string, cwd: string): Promise<string> {
   return new Promise((resolve) => {
-    const child = exec(`/usr/local/bin/claude -p --append-system-prompt 'You are a coordinator. Respond ONLY with a JSON block, nothing else.'`, {
-      shell: '/bin/zsh',
+    const child = exec(`${CLAUDE_BIN} -p --permission-mode ${CLAUDE_PERMISSION_MODE} --append-system-prompt 'You are a coordinator. Respond ONLY with a JSON block, nothing else.'`, {
+      shell: '/bin/bash',
       env: { ...process.env, NODE_OPTIONS: '' },
       cwd: cwd || process.env.HOME,
       maxBuffer: 50 * 1024 * 1024,
@@ -555,7 +571,7 @@ Output ONLY test code using appropriate testing framework.`,
 
   return `${roleInstructions[role] || `You are a ${role} agent.`}
 Working directory: ${cwd}
-You have Ruflo MCP tools available (memory_store, memory_search).
+Your output will be automatically stored in Ruflo memory for context sharing.
 
 YOUR TASK:
 ${task}`;
@@ -580,6 +596,11 @@ async function orchestrateWithCoordinator(
   );
   emit({ type: 'orchestration_step', step: 'swarm_init', result: swarmResult.slice(0, 500) });
 
+  const sessionKey = `coord-session-${Date.now()}`;
+
+  memoryStore(`user-request-${sessionKey}`, userMsg, 'coordinator');
+  emit({ type: 'orchestration_step', step: 'memory_store', result: `Storing user request (async)` });
+
   const history: { round: number; agent: string; task: string; output: string }[] = [];
 
   for (let round = 0; round < MAX_COORDINATOR_ROUNDS; round++) {
@@ -587,6 +608,7 @@ async function orchestrateWithCoordinator(
     let coordPrompt = `You are the Ruflo Coordinator. You decide WHICH agent to run next. You do NOT do the work yourself.
 
 Available agents: researcher, coder, reviewer, tester
+Agent outputs are stored in Ruflo memory (namespace "coordinator") for persistence.
 
 RESPOND WITH ONLY JSON (no markdown, no explanation, no code):
 
@@ -666,9 +688,9 @@ Include:
 4. Any remaining notes`;
 
       const finalChild = exec(
-        `/usr/local/bin/claude -p --append-system-prompt 'Produce a clean final response combining all agent work. Do NOT output JSON.'`,
+        `${CLAUDE_BIN} -p --permission-mode ${CLAUDE_PERMISSION_MODE} --append-system-prompt 'Produce a clean final response combining all agent work. Do NOT output JSON.'`,
         {
-          shell: '/bin/zsh',
+          shell: '/bin/bash',
           env: { ...process.env, NODE_OPTIONS: '' },
           cwd: cwd || process.env.HOME,
           maxBuffer: 50 * 1024 * 1024,
@@ -689,6 +711,8 @@ Include:
           synthResolve();
         });
       });
+
+      memoryStore(`${sessionKey}-final`, synthResult, 'coordinator');
 
       break;
     }
@@ -728,6 +752,9 @@ Include:
         task: decision.task,
         output: agentOutput,
       });
+
+      memoryStore(`${sessionKey}-round-${round + 1}-${agentType}`, agentOutput, 'coordinator');
+      emit({ type: 'orchestration_step', step: 'memory_store', result: `Storing ${agentType} output (async)` });
 
       emit({ type: 'level_complete', level: `round-${round + 1}` });
     }
@@ -779,8 +806,8 @@ app.post('/api/chat', (req, res) => {
       });
   } else {
     // Direct mode — single claude -p, no agents
-    const child = exec(`/usr/local/bin/claude -p`, {
-      shell: '/bin/zsh',
+    const child = exec(`${CLAUDE_BIN} -p --permission-mode ${CLAUDE_PERMISSION_MODE}`, {
+      shell: '/bin/bash',
       env: { ...process.env, NODE_OPTIONS: '' },
       cwd: workDir,
       maxBuffer: 50 * 1024 * 1024,
@@ -886,7 +913,10 @@ server.listen(PORT, HOST, () => {
   console.log(`\n  Ruflo Web UI Backend`);
   console.log(`  ─────────────────────`);
   console.log(`  Server:  http://${HOST}:${PORT}`);
+  console.log(`  Claude:  ${CLAUDE_BIN}`);
   console.log(`  CLI:     ${CLI_BIN}`);
   console.log(`  MCP:     ${MCP_CONFIG}`);
+  console.log(`  Perms:   ${CLAUDE_PERMISSION_MODE}`);
+  console.log(`  Root:    ${PROJECT_ROOT}`);
   console.log(`  Mode:    Backend Orchestration + MCP Tools\n`);
 });

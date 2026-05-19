@@ -1,5 +1,13 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002';
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'ws://localhost:3002/ws';
+const BACKEND_PORT = process.env.NEXT_PUBLIC_BACKEND_PORT || '3002';
+
+function getBackendOrigin() {
+  if (process.env.NEXT_PUBLIC_API_URL) return process.env.NEXT_PUBLIC_API_URL;
+  if (typeof window === 'undefined') return `http://localhost:${BACKEND_PORT}`;
+  const h = window.location.hostname;
+  return `http://${h}:${BACKEND_PORT}`;
+}
+const API_BASE = getBackendOrigin();
+const WS_URL = process.env.NEXT_PUBLIC_WS_URL || `ws://${typeof window !== 'undefined' ? `${window.location.hostname}:${BACKEND_PORT}` : `localhost:${BACKEND_PORT}`}/ws`;
 
 export interface Message {
   role: 'user' | 'assistant' | 'agent' | 'tool' | 'orchestration';
